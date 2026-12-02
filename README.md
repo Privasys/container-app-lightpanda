@@ -35,7 +35,23 @@ Fetches a web page using Lightpanda's headless browser engine and returns the co
 
 **Parameters:**
 - `url` (string, required) — The URL to fetch. Must start with `http://` or `https://`.
-- `format` (string, optional) — Output format: `"markdown"` (default) or `"html"`.
+- `format` (string, optional): `"markdown"` (default), `"html"`, `"structured_data"`, `"semantic_tree"`, `"semantic_tree_text"`, `"png"` or `"pdf"` (the last two as base64).
+- `wait_until`, `wait_selector`, `wait_ms` (optional): when to capture the page. See `privasys.json`.
+- `user_agent` (string, optional): replaces the browser's own `User-Agent`. Lightpanda refuses any value containing `Mozilla`.
+- `args` (list of strings, optional): more `lightpanda fetch` options, one element per word:
+
+```json
+{
+  "url": "https://example.com",
+  "args": ["--strip-mode", "clutter", "--http-header", "Accept-Language: fr"]
+}
+```
+
+Only the options listed in `args.go` are accepted. Options that name a file, weaken TLS or use a proxy are refused. `--inject-script`, `--wait-script`, `--with-frames` and `--markdown-alternate` are refused while the owner restricts the allowed domains. A header set with `--http-header` goes to every host the page contacts, so do not put credentials in it.
+
+No page can connect to the app itself or to anything on the container's own network, which includes the enclave manager's gateway address. Other private networks can be read, except in a request that uses `--http-header`, `--inject-script` or `--wait-script`.
+
+At most 16 pages are read at once (2 for `png`, `pdf` and `semantic_tree`); beyond that a request waits up to 10 seconds, then gets a 503. A result over 32 MB is an error.
 
 ## Container MCP Manifest
 

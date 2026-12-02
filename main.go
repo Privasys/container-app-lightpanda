@@ -11,18 +11,16 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -77,16 +75,19 @@ func main() {
 
 type browseRequest struct {
 	URL    string `json:"url"`
-	Format string `json:"format"` // "markdown" or "html" (default: "markdown")
+	Format string `json:"format"` // see validFormat (default: "markdown")
 
 	// Wait strategy — controls when the page DOM is captured. Without one,
 	// the page is dumped at "load", before content that arrives via async
 	// fetch/XHR has rendered. Pages that build their content client-side
 	// (search results, dashboards, SPAs) need to wait for the network to
 	// settle or for a specific element to appear.
-	WaitUntil    string `json:"wait_until"`    // load|domcontentloaded|networkidle|networkalmostidle|done (default: networkidle)
+	WaitUntil    string `json:"wait_until"`    // see validWaitUntil (default: networkidle)
 	WaitSelector string `json:"wait_selector"` // CSS selector to wait for before dumping
 	WaitMs       int    `json:"wait_ms"`       // timeout cap for the wait condition, in ms
+
+	UserAgent string   `json:"user_agent"` // replaces lightpanda's own User-Agent
+	Args      []string `json:"args"`       // more `lightpanda fetch` flags, see allowedFlags
 }
 
 // validWaitUntil is the lifecycle-event whitelist accepted by lightpanda's
@@ -94,6 +95,13 @@ type browseRequest struct {
 // the subprocess. (networkalmostidle added in lightpanda 0.3.2.)
 var validWaitUntil = map[string]bool{
 	"load": true, "domcontentloaded": true, "networkidle": true, "networkalmostidle": true, "done": true,
+	"settled": true,
+}
+
+// validFormat is what `fetch --dump` can produce. png and pdf come back as base64.
+var validFormat = map[string]bool{
+	"markdown": true, "html": true, "semantic_tree": true, "semantic_tree_text": true,
+	"structured_data": true, "png": true, "pdf": true,
 }
 
 const (
@@ -117,7 +125,16 @@ func handleBrowse(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req browseRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	err := dec.Decode(&req)
+	if err == nil {
+		// Read to the end: net/http only notices a caller who leaves once the body
+		// is consumed, and that is what stops the browser.
+		if _, end := dec.Token(); end != io.EOF {
+			err = errors.New("data after the JSON body")
+		}
+	}
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
@@ -139,99 +156,63 @@ func handleBrowse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	format := req.Format
-	if format == "" {
-		format = "markdown"
+	if req.Format == "" {
+		req.Format = "markdown"
 	}
-	if format != "markdown" && format != "html" {
-		writeError(w, http.StatusBadRequest, "format must be 'markdown' or 'html'")
+	if !validFormat[req.Format] {
+		writeError(w, http.StatusBadRequest, "format must be one of: markdown, html, semantic_tree, semantic_tree_text, structured_data, png, pdf")
 		return
 	}
 
-	waitUntil := req.WaitUntil
-	if waitUntil == "" {
-		waitUntil = defaultWaitUntil
+	if req.WaitUntil == "" {
+		req.WaitUntil = defaultWaitUntil
 	}
-	if !validWaitUntil[waitUntil] {
-		writeError(w, http.StatusBadRequest, "wait_until must be one of: load, domcontentloaded, networkidle, networkalmostidle, done")
+	if !validWaitUntil[req.WaitUntil] {
+		writeError(w, http.StatusBadRequest, "wait_until must be one of: load, domcontentloaded, networkidle, networkalmostidle, done, settled")
 		return
 	}
-	waitMs := req.WaitMs
-	if waitMs < 0 {
-		waitMs = 0
+	req.WaitMs = min(max(req.WaitMs, 0), maxWaitMs)
+
+	if req.WaitSelector != "" {
+		if err := checkValue("wait_selector", req.WaitSelector); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
-	if waitMs > maxWaitMs {
-		waitMs = maxWaitMs
+	if req.UserAgent != "" {
+		if err := checkLine("user_agent", req.UserAgent); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if err := checkArgs(req.Args, hostsRestricted()); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 
-	content, err := fetchURL(ctx, req.URL, format, waitUntil, req.WaitSelector, waitMs)
+	content, err := fetchPage(ctx, req)
+	if errors.Is(err, errBusy) {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
 	if err != nil {
-		log.Printf("[browse] error fetching %s: %v", req.URL, err)
+		logged := err
+		if errors.Is(err, errNoResult) {
+			logged = errNoResult
+		}
+		log.Printf("[browse] error fetching %s: %v", req.URL, logged)
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("fetch failed: %v", err))
 		return
 	}
 
 	writeJSON(w, http.StatusOK, browseResponse{
 		URL:     req.URL,
-		Format:  format,
+		Format:  req.Format,
 		Content: content,
 	})
-}
-
-func fetchURL(ctx context.Context, url, format, waitUntil, waitSelector string, waitMs int) (string, error) {
-	// Since 0.4.0 lightpanda loads no iframes unless asked to. Their text is not in
-	// the dump either way, but some pages fill themselves in from a frame's message.
-	// --json reports the page and any error separately (see pageContent).
-	args := []string{"fetch", "--json", "--dump", format, "--load-resources", "iframe"}
-	if waitUntil != "" {
-		args = append(args, "--wait-until", waitUntil)
-	}
-	if waitSelector != "" {
-		args = append(args, "--wait-selector", waitSelector)
-	}
-	if waitMs > 0 {
-		args = append(args, "--wait-ms", strconv.Itoa(waitMs))
-	}
-	args = append(args, url)
-
-	cmd := exec.CommandContext(ctx, "/bin/lightpanda", args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	runErr := cmd.Run()
-	if ctx.Err() != nil {
-		return "", ctx.Err()
-	}
-	content, err := pageContent(stdout.Bytes())
-	if errors.Is(err, errNoResult) {
-		return "", fmt.Errorf("%w (%v): %s", err, runErr, strings.TrimSpace(stderr.String()))
-	}
-	return content, err
-}
-
-var errNoResult = errors.New("no result from the browser")
-
-// pageContent reads the object `lightpanda fetch --json` prints for a page.
-//
-// A wait condition that is not met by the deadline is reported as "Timeout" (and
-// exit code 1) next to whatever the page holds by then. The browse tool promises
-// that content, so a timeout is not a failure here. Any other error is.
-func pageContent(out []byte) (string, error) {
-	var page struct {
-		Content string  `json:"content"`
-		Error   *string `json:"error"`
-	}
-	if err := json.Unmarshal(out, &page); err != nil {
-		return "", errNoResult
-	}
-	if page.Error != nil && *page.Error != "Timeout" {
-		return "", errors.New(*page.Error)
-	}
-	return page.Content, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -292,6 +273,13 @@ func handleConfigure(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "configured"})
 }
 
+// hostsRestricted reports whether the owner limits which domains may be opened.
+func hostsRestricted() bool {
+	policyMu.RLock()
+	defer policyMu.RUnlock()
+	return !allowAllHosts
+}
+
 // hostAllowed reports whether the fetch policy permits the given URL's host.
 func hostAllowed(rawurl string) bool {
 	policyMu.RLock()
@@ -324,6 +312,13 @@ func handleHealth(w http.ResponseWriter, _ *http.Request) {
 //  /api/v1/mcp/tools[/<name>] — MCP discovery + invoke adapter
 // ---------------------------------------------------------------------------
 
+// Kept the same as in privasys.json (TestManifestMatchesDescriptor).
+const (
+	formatDescription    = "How to return the page: 'markdown' (default, readable), 'html' (raw), 'structured_data' (JSON-LD, OpenGraph and meta tags), 'semantic_tree' or 'semantic_tree_text' (page structure), 'png' or 'pdf' (base64)."
+	userAgentDescription = "Replaces the User-Agent header the browser sends. Leave unset unless the user asks for a specific value. Lightpanda refuses any value containing 'Mozilla'."
+	argsDescription      = "Optional extra `lightpanda fetch` options, one list element per word, for example [\"--strip-mode\", \"clutter\", \"--with-frames\"]. Accepted: --strip-mode, --dump-selector, --dump-max-bytes, --with-frames (html only), --with-base, --markdown-alternate, --png-mode, --load-resources, --locale, --timezone, --http-header, --http-version, --http-timeout, --http-connect-timeout, --user-agent-suffix, --obey-robots, --block-private-networks, --block-urls, --terminate-ms, --wait-script, --inject-script. A header set with --http-header goes to every host the page contacts, so do not put credentials in it. With --http-header or a script option, private network addresses cannot be reached."
+)
+
 var browseToolDescriptor = map[string]any{
 	"name":        "browse",
 	"description": "Fetch a web page by URL and return its readable content as Markdown (or HTML). Use this to read the full content of a specific page — a URL the user gives you, or a result found via web search — when a search snippet is not enough to answer. For pages that build their content in the browser (search results, dashboards, single-page apps), use the wait_* parameters so the dynamically loaded content is captured.",
@@ -336,12 +331,12 @@ var browseToolDescriptor = map[string]any{
 			},
 			"format": map[string]any{
 				"type":        "string",
-				"enum":        []string{"markdown", "html"},
-				"description": "Return the content as 'markdown' (default, readable) or 'html' (raw).",
+				"enum":        []string{"markdown", "html", "semantic_tree", "semantic_tree_text", "structured_data", "png", "pdf"},
+				"description": formatDescription,
 			},
 			"wait_until": map[string]any{
 				"type":        "string",
-				"enum":        []string{"load", "domcontentloaded", "networkidle", "networkalmostidle", "done"},
+				"enum":        []string{"load", "domcontentloaded", "networkidle", "networkalmostidle", "done", "settled"},
 				"description": "When to capture the page. 'networkidle' (default) captures when the network goes quiet — good for most pages. 'done' waits until ALL page operations finish (slower, fullest render). 'networkalmostidle' tolerates a couple of lingering connections (keep-alive/analytics). 'load' / 'domcontentloaded' fire earliest. This is the lever for how long to wait — wait_ms is only the deadline, not a delay.",
 			},
 			"wait_selector": map[string]any{
@@ -351,6 +346,15 @@ var browseToolDescriptor = map[string]any{
 			"wait_ms": map[string]any{
 				"type":        "integer",
 				"description": "Maximum time in milliseconds to wait for the wait_until / wait_selector condition before giving up and capturing whatever is there (a deadline/timeout, NOT a fixed delay — there is no fixed-sleep mode). Default 5000, max 30000. Raise it for slow pages.",
+			},
+			"user_agent": map[string]any{
+				"type":        "string",
+				"description": userAgentDescription,
+			},
+			"args": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": argsDescription,
 			},
 		},
 		"required": []string{"url"},
@@ -389,7 +393,9 @@ func handleMCPInvoke(w http.ResponseWriter, r *http.Request) {
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false) // would turn every < and > of a page into six bytes
+	enc.Encode(v)
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {

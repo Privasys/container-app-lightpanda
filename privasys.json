@@ -13,8 +13,8 @@
           },
           "format": {
             "type": "string",
-            "enum": ["markdown", "html"],
-            "description": "Return the content as 'markdown' (default, readable) or 'html' (raw).",
+            "enum": ["markdown", "html", "semantic_tree", "semantic_tree_text", "structured_data", "png", "pdf"],
+            "description": "How to return the page: 'markdown' (default, readable), 'html' (raw), 'structured_data' (JSON-LD, OpenGraph and meta tags), 'semantic_tree' or 'semantic_tree_text' (page structure), 'png' or 'pdf' (base64).",
             "default": "markdown"
           },
           "wait_until": {
@@ -24,7 +24,8 @@
               "domcontentloaded",
               "networkidle",
               "networkalmostidle",
-              "done"
+              "done",
+              "settled"
             ],
             "description": "When to capture the page. 'networkidle' (default) captures when the network goes quiet — good for most pages. 'done' waits until ALL page operations finish (slower, fullest render). 'networkalmostidle' tolerates a couple of lingering connections (keep-alive/analytics). 'load' / 'domcontentloaded' fire earliest. This is the lever for how long to wait — wait_ms is only the deadline, not a delay.",
             "default": "networkidle"
@@ -36,6 +37,15 @@
           "wait_ms": {
             "type": "integer",
             "description": "Maximum time in milliseconds to wait for the wait_until / wait_selector condition before giving up and capturing whatever is there (a deadline/timeout, NOT a fixed delay — there is no fixed-sleep mode). Default 5000, max 30000. Raise it for slow pages."
+          },
+          "user_agent": {
+            "type": "string",
+            "description": "Replaces the User-Agent header the browser sends. Leave unset unless the user asks for a specific value. Lightpanda refuses any value containing 'Mozilla'."
+          },
+          "args": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional extra `lightpanda fetch` options, one list element per word, for example [\"--strip-mode\", \"clutter\", \"--with-frames\"]. Accepted: --strip-mode, --dump-selector, --dump-max-bytes, --with-frames (html only), --with-base, --markdown-alternate, --png-mode, --load-resources, --locale, --timezone, --http-header, --http-version, --http-timeout, --http-connect-timeout, --user-agent-suffix, --obey-robots, --block-private-networks, --block-urls, --terminate-ms, --wait-script, --inject-script. A header set with --http-header goes to every host the page contacts, so do not put credentials in it. With --http-header or a script option, private network addresses cannot be reached."
           }
         },
         "required": ["url"]

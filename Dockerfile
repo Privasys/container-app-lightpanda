@@ -5,7 +5,7 @@
 FROM golang:1.23-bookworm AS builder
 WORKDIR /build
 COPY go.mod ./
-COPY main.go ./
+COPY main.go args.go browser.go ./
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /lightpanda-api .
 
 # Stage 2: Final image with Lightpanda + API wrapper
