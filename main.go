@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -181,7 +182,10 @@ func handleBrowse(w http.ResponseWriter, r *http.Request) {
 }
 
 func fetchURL(ctx context.Context, url, format, waitUntil, waitSelector string, waitMs int) (string, error) {
-	args := []string{"fetch", "--dump", format}
+	// Since 0.4.0 lightpanda loads no iframes unless asked to. Their text is not in
+	// the dump either way, but some pages fill themselves in from a frame's message.
+	// --json reports the page and any error separately (see pageContent).
+	args := []string{"fetch", "--json", "--dump", format, "--load-resources", "iframe"}
 	if waitUntil != "" {
 		args = append(args, "--wait-until", waitUntil)
 	}
@@ -198,11 +202,36 @@ func fetchURL(ctx context.Context, url, format, waitUntil, waitSelector string, 
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr.String()))
+	runErr := cmd.Run()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
 	}
+	content, err := pageContent(stdout.Bytes())
+	if errors.Is(err, errNoResult) {
+		return "", fmt.Errorf("%w (%v): %s", err, runErr, strings.TrimSpace(stderr.String()))
+	}
+	return content, err
+}
 
-	return stdout.String(), nil
+var errNoResult = errors.New("no result from the browser")
+
+// pageContent reads the object `lightpanda fetch --json` prints for a page.
+//
+// A wait condition that is not met by the deadline is reported as "Timeout" (and
+// exit code 1) next to whatever the page holds by then. The browse tool promises
+// that content, so a timeout is not a failure here. Any other error is.
+func pageContent(out []byte) (string, error) {
+	var page struct {
+		Content string  `json:"content"`
+		Error   *string `json:"error"`
+	}
+	if err := json.Unmarshal(out, &page); err != nil {
+		return "", errNoResult
+	}
+	if page.Error != nil && *page.Error != "Timeout" {
+		return "", errors.New(*page.Error)
+	}
+	return page.Content, nil
 }
 
 // ---------------------------------------------------------------------------
